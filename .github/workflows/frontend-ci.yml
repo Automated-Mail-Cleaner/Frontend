@@ -1,0 +1,90 @@
+name: Frontend CI
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-ci-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ESLint
+            script: lint
+          - name: TypeScript Check
+            script: typecheck
+          - name: Build Validation
+            script: build
+    env:
+      CHECK_SCRIPT: ${{ matrix.script }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check frontend prerequisites
+        id: project
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(".")
+          script = os.environ["CHECK_SCRIPT"]
+          missing = []
+          manifest = {}
+          if Path("package.json").is_file():
+              manifest = json.loads(Path("package.json").read_text(encoding="utf-8-sig"))
+          else:
+              missing.append("package.json at the repository root")
+          command = manifest.get("scripts", {}).get(script)
+          if not isinstance(command, str) or not command.strip():
+              missing.append(f"a package.json script named {script}")
+
+          locks = [p for p in ("package-lock.json", "npm-shrinkwrap.json") if Path(p).is_file()]
+          if len(locks) != 1:
+              missing.append("one committed npm lockfile (package-lock.json or npm-shrinkwrap.json)")
+          if any(Path(p).exists() for p in ("pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")) or (
+              manifest.get("packageManager") and not manifest["packageManager"].startswith("npm@")
+          ):
+              missing.append("CI installation and caching configured for the project's chosen package manager")
+
+          version_file = next((p for p in (".nvmrc", ".node-version") if Path(p).is_file()), None)
+          if not version_file and (manifest.get("engines", {}).get("node") or manifest.get("volta", {}).get("node")):
+              version_file = "package.json"
+          if not version_file:
+              missing.append("a Node version in .nvmrc, .node-version, or package.json (engines.node or volta.node)")
+
+          if script == "lint" and not (list(root.glob("eslint.config.*")) or list(root.glob(".eslintrc*"))
+                                       or manifest.get("eslintConfig")):
+              missing.append("an ESLint configuration covering JS, TS, JSX, TSX and React Hooks")
+          if script == "typecheck" and not list(root.glob("tsconfig*.json")):
+              missing.append("TypeScript project configuration and a no-emit check covering all projects")
+          if missing:
+              for prerequisite in missing:
+                  print(f"::error::Frontend CI requires {prerequisite}.")
+              raise SystemExit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"node_file={version_file}", f"lockfile={locks[0]}", sep="\n", file=output)
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: ${{ steps.project.outputs.node_file }}
+          cache: npm
+          cache-dependency-path: ${{ steps.project.outputs.lockfile }}
+
+      - run: npm ci --include=dev
+      - name: Run ${{ matrix.name }}
+        run: npm run "$CHECK_SCRIPT"

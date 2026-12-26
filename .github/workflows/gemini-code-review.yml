@@ -1,0 +1,64 @@
+name: Gemini PR review
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+concurrency:
+  group: gemini-pr-${{ github.event.pull_request.number }}
+  # One writer per PR. Finish an in-flight GitHub write before starting the next run.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  review:
+    name: Run Gemini reviewer
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+      REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Mark current snapshot pending
+        id: pending
+        run: |
+          snapshot=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[.state,.base.sha,.head.sha] | join(" ")')
+          if [[ "$snapshot" != "open $REVIEW_BASE $REVIEW_HEAD" ]]; then
+            echo "Obsolete review snapshot"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$REVIEW_HEAD" -f state=pending \
+            -f context='Gemini Code Review' -f description='Review in progress' -f target_url="$RUN_URL" --silent
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        id: checkout
+        if: steps.pending.outputs.current == 'true'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Mark initialization failure
+        if: failure() && (steps.pending.outcome == 'failure' || steps.checkout.outcome == 'failure')
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$REVIEW_HEAD" -f state=error \
+            -f context='Gemini Code Review' -f description='INCOMPLETE - initialization failed' -f target_url="$RUN_URL" --silent
+
+      - name: Review changes and comment
+        if: steps.pending.outputs.current == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.1-flash-lite' }}
+          REVIEW_MAX_FILES: ${{ vars.REVIEW_MAX_FILES }}
+          REVIEW_MAX_REQUESTS: ${{ vars.REVIEW_MAX_REQUESTS }}
+          REVIEW_INPUT_CHARS: ${{ vars.REVIEW_INPUT_CHARS }}
+          REVIEW_OUTPUT_TOKENS: ${{ vars.REVIEW_OUTPUT_TOKENS }}
+          REVIEW_TIMEOUT: ${{ vars.REVIEW_TIMEOUT }}
+        run: python3 -I .github/scripts/gemini_review.py
